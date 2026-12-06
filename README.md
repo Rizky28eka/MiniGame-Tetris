@@ -71,7 +71,7 @@ flowchart LR
 
 ## Getting started
 
-Requirements: Flutter 3.6 or newer.
+Requirements: Flutter 3.44 (the version it is developed and tested with).
 
 ```bash
 git clone https://github.com/Rizky28eka/MiniGame-Tetris.git

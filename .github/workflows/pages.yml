@@ -21,6 +21,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
+          # Versi yang dipakai saat pengembangan; stable terbaru menandai material.dart sebagai usang
+          flutter-version: 3.44.9
           channel: stable
           cache: true
       - run: flutter pub get
