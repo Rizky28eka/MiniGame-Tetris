@@ -1,19 +1,23 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
+import 'package:tetris_flutter/game/high_score_store.dart';
 import 'package:tetris_flutter/game/level.dart';
 import 'package:tetris_flutter/game/piece.dart';
 import 'package:tetris_flutter/game/rotation.dart';
+import 'package:tetris_flutter/game/score.dart';
 import 'package:tetris_flutter/game/touch.dart';
 import 'package:tetris_flutter/game/vector.dart';
+
+export 'package:tetris_flutter/game/high_score_store.dart';
+
+enum GameStatus { playing, paused, gameOver }
 
 class Board extends ChangeNotifier {
   static const Duration lockDelayTime = Duration(seconds: 1);
   static const Duration animationTime = Duration(milliseconds: 600);
   static const int x = 10;
   static const int y = 2 * x;
-  static const bool isAnimationEnabled = true;
-
   Ticker? _ticker;
   int lastMovedTime = 0;
 
@@ -35,38 +39,136 @@ class Board extends ChangeNotifier {
 
   int get clearedLines => _clearedLines;
 
+  int get level => getLevel(_clearedLines).id;
+
+  int _score = 0;
+
+  int get score => _score;
+
+  int _highScore = 0;
+
+  int get highScore => _highScore;
+
+  /// Benar bila permainan yang baru berakhir memecahkan rekor.
+  bool isNewHighScore = false;
+
+  GameStatus _status = GameStatus.playing;
+
+  GameStatus get status => _status;
+
+  bool get isPlaying => _status == GameStatus.playing;
+
+  bool _holdUsed = false;
+
+  final bool animationsEnabled;
+
+  final HighScoreStore _store;
+
+  late final Future<void> ready;
+
   List<AnimationController> animationController;
 
-  Board(TickerProvider tickerProvider)
-      : currentPiece = Piece.empty(),
+  Board(
+    TickerProvider tickerProvider, {
+    this.animationsEnabled = true,
+    HighScoreStore? store,
+  })  : currentPiece = Piece.empty(),
         _blocked = [],
         _cursor = Vector.zero,
-        animationController = isAnimationEnabled
+        _store = store ?? PrefsHighScoreStore(),
+        animationController = animationsEnabled
             ? List.generate(
                 x * y,
                 (index) => AnimationController(
                     duration: animationTime, vsync: tickerProvider),
               )
             : [] {
+    ready = _loadHighScore();
     _ticker = tickerProvider.createTicker(onTick);
     _ticker?.start();
     startGame();
   }
 
+  Future<void> _loadHighScore() async {
+    final saved = await _store.load();
+    if (saved > _highScore) {
+      _highScore = saved;
+      notifyListeners();
+    }
+  }
+
   int ticks = 0;
 
   void onTick(Duration elapsed) {
+    if (!isPlaying) {
+      return;
+    }
     if (ticks % getLevel(clearedLines).speed == 0) {
       move(const Vector(0, -1));
     }
     if (isBlockOut()) {
-      startGame();
+      _gameOver();
     } else if (!canMove(const Vector(0, -1)) && isLockDelayExpired()) {
-      merge();
-      clearRows();
-      spawn();
+      lock();
     }
     ticks++;
+  }
+
+  /// Mengunci bidak yang sedang jatuh, menghapus baris penuh, lalu memunculkan bidak berikutnya.
+  void lock() {
+    merge();
+    clearRows();
+    spawn();
+  }
+
+  void pause() {
+    if (isPlaying) {
+      _status = GameStatus.paused;
+      notifyListeners();
+    }
+  }
+
+  void resume() {
+    if (_status == GameStatus.paused) {
+      _status = GameStatus.playing;
+      _notify(); // lock delay dihitung ulang dari saat lanjut
+    }
+  }
+
+  void togglePause() => isPlaying ? pause() : resume();
+
+  void restart() {
+    _nextPieces.clear();
+    startGame();
+  }
+
+  void _gameOver() {
+    _status = GameStatus.gameOver;
+    if (_score > _highScore) {
+      _highScore = _score;
+      isNewHighScore = true;
+      _store.save(_highScore);
+    }
+    notifyListeners();
+  }
+
+  /// Menyiapkan keadaan papan tertentu; hanya untuk pengujian.
+  @visibleForTesting
+  void debugSetup({
+    Iterable<Vector> blocked = const [],
+    required Piece piece,
+    required Vector cursor,
+    int score = 0,
+  }) {
+    _blocked
+      ..clear()
+      ..addAll(blocked);
+    currentPiece = piece;
+    _cursor = cursor;
+    _score = score;
+    _holdUsed = false;
+    _status = GameStatus.playing;
+    lastMovedTime = DateTime.now().millisecondsSinceEpoch;
   }
 
   @override
@@ -80,8 +182,22 @@ class Board extends ChangeNotifier {
       DateTime.now().millisecondsSinceEpoch - lockDelayTime.inMilliseconds;
 
   void hardDrop() {
-    while (move(const Vector(0, -1))) {}
+    if (!isPlaying) {
+      return;
+    }
+    while (move(const Vector(0, -1))) {
+      _score += hardDropPoints;
+    }
     lastMovedTime = 0;
+  }
+
+  /// Turun satu petak atas permintaan pemain (bernilai poin, berbeda dari gravitasi).
+  bool softDrop() {
+    final moved = move(const Vector(0, -1));
+    if (moved) {
+      _score += softDropPoints;
+    }
+    return moved;
   }
 
   void startGame() {
@@ -105,7 +221,7 @@ class Board extends ChangeNotifier {
           .isEmpty;
 
   bool move(Vector offset) {
-    if (canMove(offset)) {
+    if (isPlaying && canMove(offset)) {
       _cursor += offset;
       _notify();
       return true;
@@ -117,6 +233,9 @@ class Board extends ChangeNotifier {
       inBounds(offset: offset) && isFree(offset: offset);
 
   bool rotate({bool clockwise = true}) {
+    if (!isPlaying) {
+      return false;
+    }
     final from = currentPiece.rotation;
     currentPiece.rotate(clockwise: clockwise);
     if (inBounds() && isFree()) {
@@ -126,7 +245,6 @@ class Board extends ChangeNotifier {
       if (canMove(kick)) {
         _cursor += kick;
       }
-      debugPrint('$from${currentPiece.rotation} rotated with first kick $kick');
       _notify();
       return true;
     } else {
@@ -134,18 +252,17 @@ class Board extends ChangeNotifier {
       for (final kick in kicks) {
         if (inBounds(offset: kick) && isFree(offset: kick)) {
           _cursor += kick;
-          debugPrint('$from${currentPiece.rotation} rotated with kick $kick');
           _notify();
           return true;
         }
       }
     }
-    debugPrint('Rotation reverted');
     currentPiece.rotate(clockwise: !clockwise);
     return false;
   }
 
   void spawn() {
+    _holdUsed = false;
     if (_nextPieces.length <= 3) {
       _nextPieces.addAll(nextPieceBag);
     }
@@ -173,8 +290,7 @@ class Board extends ChangeNotifier {
             .where((element) => element.y > yp)
             .map((e) => e + const Vector(0, -1));
         blocked = [...belowVectors, ...aboveVectors];
-        debugPrint('Cleared row $yp');
-        if (isAnimationEnabled) {
+        if (animationsEnabled) {
           for (var x = 0; x < Board.x; x++) {
             final index = (Board.y - yp - 1) * Board.x + x;
             animationController[index]
@@ -193,15 +309,20 @@ class Board extends ChangeNotifier {
         }
       }
     }
-    if (!isAnimationEnabled) {
+    if (!animationsEnabled) {
       _blocked
         ..clear()
         ..addAll(blocked);
     }
+    _score += lineClearPoints(clearedRows, level);
     _clearedLines += clearedRows;
   }
 
-  void hold() {
+  /// Menukar bidak dengan bidak simpanan. Hanya sekali per bidak; mengembalikan false bila ditolak.
+  bool hold() {
+    if (!isPlaying || _holdUsed) {
+      return false;
+    }
     final tmp = currentPiece;
     while (tmp.rotation != Rotation.zero) {
       tmp.rotate();
@@ -213,17 +334,20 @@ class Board extends ChangeNotifier {
       currentPiece = holdPiece!;
       holdPiece = tmp;
     }
+    _holdUsed = true;
     _cursor = currentPiece.spawnOffset(x, y);
     _notify();
+    return true;
   }
 
   void reset() {
-    spawn();
-    _blocked
-      ..clear()
-      ..addAll(getPredefinedBlockedTiles());
+    _blocked.clear();
     _clearedLines = 0;
+    _score = 0;
+    isNewHighScore = false;
     holdPiece = null;
+    _status = GameStatus.playing;
+    spawn();
   }
 
   /// https://harddrop.com/wiki/Top_out
@@ -265,110 +389,44 @@ class Board extends ChangeNotifier {
   List<Tile> getTiles() => List.generate(
       Board.x * Board.y, (index) => _getTile(_tileVectorFromIndex(index)));
 
-  static List<Vector> getPredefinedBlockedTiles() {
-    final board = [
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-
-      // empty
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-
-      // clear rows test
-      //[1, 1, 1, 1, 1, 1, 1, 0, 0, 1],
-      //[1, 1, 1, 1, 1, 1, 0, 0, 1, 1],
-      //[1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-      //[1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-      //[1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-
-      // j piece test
-      //[0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
-      //[0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-      //[0, 0, 0, 0, 0, 1, 1, 0, 0, 1],
-      //[0, 0, 0, 0, 0, 1, 1, 0, 1, 1],
-      //[0, 0, 0, 0, 0, 1, 1, 0, 1, 1],
-
-      // t piece test
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 0, 1, 1, 0, 0, 0, 0, 0, 0],
-      //[1, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-      //[1, 0, 1, 1, 0, 0, 0, 0, 0, 0],
-
-      // i piece test
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 1, 1, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[1, 1, 0, 1, 0, 0, 0, 0, 0, 0],
-      //[1, 1, 0, 1, 1, 1, 0, 0, 0, 0],
-      //[1, 1, 0, 1, 1, 1, 0, 0, 0, 0],
-
-      // i piece test
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-      //[0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
-      //[1, 1, 1, 0, 0, 0, 0, 1, 0, 0],
-      //[1, 1, 0, 0, 0, 0, 0, 1, 0, 0],
-      //[1, 0, 0, 0, 0, 1, 1, 1, 0, 0],
-    ].reversed.toList();
-    final blocked = <Vector>[];
-    for (var yp = 0; yp < board.length; yp++) {
-      for (var xp = 0; xp < board.first.length; xp++) {
-        if (board[yp][xp] == 1) {
-          blocked.add(Vector(xp, yp));
-        }
-      }
+  KeyEventResult onKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent) {
+      return KeyEventResult.ignored;
     }
-    return blocked;
-  }
-
-  KeyEventResult onKey(FocusNode node, RawKeyEvent event) {
-    if (event is RawKeyDownEvent) {
-      if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-        move(const Vector(-1, 0));
-      } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
-        move(const Vector(1, 0));
-      } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-        hold();
-      } else if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-        move(const Vector(0, -1));
-      } else if (event.logicalKey == LogicalKeyboardKey.keyA) {
-        rotate(clockwise: false);
-      } else if (event.logicalKey == LogicalKeyboardKey.keyD) {
-        rotate();
-      } else if (event.logicalKey == LogicalKeyboardKey.space) {
-        hardDrop();
-      } else if (event.logicalKey == LogicalKeyboardKey.escape) {
-        _nextPieces.clear();
-        startGame();
-      }
+    final key = event.logicalKey;
+    final repeating = event is KeyRepeatEvent;
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      move(const Vector(-1, 0));
+    } else if (key == LogicalKeyboardKey.arrowRight) {
+      move(const Vector(1, 0));
+    } else if (key == LogicalKeyboardKey.arrowDown) {
+      softDrop();
+    } else if (repeating) {
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.arrowUp) {
+      hold();
+    } else if (key == LogicalKeyboardKey.keyA) {
+      rotate(clockwise: false);
+    } else if (key == LogicalKeyboardKey.keyD) {
+      rotate();
+    } else if (key == LogicalKeyboardKey.space) {
+      hardDrop();
+    } else if (key == LogicalKeyboardKey.keyP || key == LogicalKeyboardKey.escape) {
+      togglePause();
+    } else if (key == LogicalKeyboardKey.keyR ||
+        (key == LogicalKeyboardKey.enter && _status == GameStatus.gameOver)) {
+      restart();
+    } else {
+      // Tombol lain (mis. F5, F12 di web) dibiarkan untuk browser.
+      return KeyEventResult.ignored;
     }
     return KeyEventResult.handled;
   }
 
   void onTapUp(BuildContext context, TapUpDetails details) {
+    if (!isPlaying) {
+      return;
+    }
     final box = context.findRenderObject() as RenderBox;
     final localOffset = box.globalToLocal(details.globalPosition);
     final x = localOffset.dx;
@@ -387,7 +445,7 @@ class Board extends ChangeNotifier {
       case TouchAction.up:
         break;
       case TouchAction.down:
-        move(const Vector(0, -1));
+        softDrop();
         break;
       case TouchAction.upEnd:
         hold();

@@ -9,7 +9,13 @@ import 'package:tetris_flutter/game/touch.dart';
 import 'package:tetris_flutter/game/vector.dart';
 
 class Tetris extends StatefulWidget {
-  const Tetris({Key? key}) : super(key: key);
+  const Tetris({super.key, this.store, this.animations = true});
+
+  /// Tempat skor tertinggi disimpan; bawaannya `SharedPreferences`.
+  final HighScoreStore? store;
+
+  /// Animasi hapus baris; dimatikan di pengujian.
+  final bool animations;
 
   @override
   State<Tetris> createState() => _TetrisState();
@@ -18,7 +24,11 @@ class Tetris extends StatefulWidget {
 class _TetrisState extends State<Tetris> with TickerProviderStateMixin {
   @override
   Widget build(BuildContext context) => ChangeNotifierProvider(
-        create: (context) => Board(this),
+        create: (context) => Board(
+          this,
+          store: widget.store,
+          animationsEnabled: widget.animations,
+        ),
         child: const TetrisView(),
       );
 }
@@ -31,7 +41,7 @@ class TetrisView extends StatelessWidget {
         onTapUp: (details) => context.read<Board>().onTapUp(context, details),
         onTouch: context.read<Board>().onTouch,
         child: Focus(
-          onKey: context.read<Board>().onKey,
+          onKeyEvent: context.read<Board>().onKey,
           autofocus: true,
           child: Scaffold(
             body: SafeArea(
@@ -60,6 +70,8 @@ class LeftView extends StatelessWidget {
   Widget build(BuildContext context) {
     final piece = context.select<Board, Piece?>((value) => value.holdPiece);
     final lines = context.select<Board, int>((value) => value.clearedLines);
+    final score = context.select<Board, int>((value) => value.score);
+    final best = context.select<Board, int>((value) => value.highScore);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.center,
       mainAxisAlignment: MainAxisAlignment.center,
@@ -72,12 +84,18 @@ class LeftView extends StatelessWidget {
             children: [const Text('HOLD'), PieceView(piece: piece)],
           ),
         ),
-        const SizedBox(height: 50),
+        const SizedBox(height: 24),
         PanelView(
           topRight: false,
           bottomRight: false,
           child: Column(
             children: [
+              const Text('SCORE'),
+              Text('$score'),
+              const SizedBox(height: 10),
+              const Text('BEST'),
+              Text('$best'),
+              const SizedBox(height: 10),
               const Text('LEVEL'),
               Text('${getLevel(lines).id}'),
               const SizedBox(height: 10),
@@ -85,6 +103,12 @@ class LeftView extends StatelessWidget {
               Text('$lines'),
             ],
           ),
+        ),
+        const SizedBox(height: 12),
+        IconButton(
+          tooltip: 'Pause',
+          icon: const Icon(Icons.pause),
+          onPressed: context.read<Board>().pause,
         ),
       ],
     );
@@ -97,8 +121,15 @@ class CenterView extends StatelessWidget {
   const CenterView(this.constraints, {Key? key}) : super(key: key);
 
   @override
-  Widget build(BuildContext context) =>
-      PanelView(child: BoardView(constraints));
+  Widget build(BuildContext context) => PanelView(
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            BoardView(constraints),
+            const Positioned.fill(child: StatusOverlay()),
+          ],
+        ),
+      );
 }
 
 class RightView extends StatelessWidget {
@@ -141,7 +172,8 @@ class BoardView extends StatelessWidget {
     final height = tileDimension * Board.y + _divider * Board.y;
     final gridSize = Size(width, height);
 
-    final tiles = context.watch<Board>().getTiles();
+    final board = context.watch<Board>();
+    final tiles = board.getTiles();
     final gridItems = <Widget>[];
     for (var index = 0; index < tiles.length; index++) {
       BoxDecoration decoration;
@@ -173,7 +205,7 @@ class BoardView extends StatelessWidget {
         decoration: decoration,
       );
 
-      if (Board.isAnimationEnabled) {
+      if (board.animationsEnabled) {
         final controller = context.read<Board>().animationController[index];
 
         final animation = Tween<double>(
@@ -190,7 +222,7 @@ class BoardView extends StatelessWidget {
           builder: (context, child) => Transform(
             transform: Matrix4.diagonal3Values(1, 1, 1)
               ..rotateZ(1 - animation.value)
-              ..scale(animation.value),
+              ..scaleByDouble(animation.value, animation.value, 1, 1),
             alignment: FractionalOffset.center,
             child: Opacity(opacity: animation.value, child: child),
           ),
@@ -301,6 +333,55 @@ class PanelView extends StatelessWidget {
             bottomRight: bottomRight ? radius : Radius.zero,
           )),
       child: child,
+    );
+  }
+}
+
+/// Lapisan di atas papan saat permainan dijeda atau sudah berakhir.
+class StatusOverlay extends StatelessWidget {
+  const StatusOverlay({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final board = context.watch<Board>();
+    if (board.isPlaying) {
+      return const SizedBox.shrink();
+    }
+    final over = board.status == GameStatus.gameOver;
+    const title = TextStyle(fontSize: 20, fontWeight: FontWeight.bold);
+    return ColoredBox(
+      color: Colors.black.withValues(alpha: 0.82),
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(over ? 'GAME OVER' : 'PAUSED', style: title),
+              const SizedBox(height: 12),
+              if (over) ...[
+                const Text('SCORE'),
+                Text('${board.score}', style: title),
+                const SizedBox(height: 8),
+                if (board.isNewHighScore)
+                  const Text('NEW BEST!', style: TextStyle(color: Colors.amber))
+                else
+                  Text('BEST ${board.highScore}'),
+                const SizedBox(height: 16),
+              ] else ...[
+                const Text('Arrows: move / soft drop\nSpace: hard drop\nA D: rotate\nUp: hold\nP or Esc: pause',
+                    textAlign: TextAlign.center),
+                const SizedBox(height: 16),
+              ],
+              FilledButton(
+                autofocus: true,
+                onPressed: over ? board.restart : board.resume,
+                child: Text(over ? 'PLAY AGAIN' : 'RESUME'),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
